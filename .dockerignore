@@ -1,0 +1,6 @@
+.git
+.env
+__pycache__/
+*.pyc
+orchestra_store.json
+*.jsonl

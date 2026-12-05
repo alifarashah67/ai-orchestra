@@ -59,6 +59,21 @@ def _utcnow() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# خطاهایی که با تلاش مجدد درست نمی‌شوند (مدل حذف/غیرسرورلس/نامعتبر).
+# برای اینها نه retry می‌کنیم نه backoff — مستقیم می‌رویم سراغ مدل بعدی.
+PERMANENT_ERROR_MARKERS = (
+    "model_not_available", "non-serverless", "does not exist", "not found",
+    "no longer available", "deprecated", "invalid model", "unknown model",
+    "model_not_found", "decommissioned", "invalid_api_key",
+    "authentication", "permission denied", "unauthorized",
+)
+
+
+def is_permanent_error(err: Exception) -> bool:
+    s = str(err).lower()
+    return any(k in s for k in PERMANENT_ERROR_MARKERS)
+
+
 # ===========================================================================
 # 1) LLMRouter — کلاینت داینامیک چندپرووایدری
 # ===========================================================================
@@ -123,10 +138,19 @@ class BaseProvider(ABC):
     def embed(self, text: str, model: Optional[str] = None) -> Optional[List[float]]:
         return None
 
+    def embed_many(self, texts: List[str],
+                   model: Optional[str] = None) -> List[Optional[List[float]]]:
+        """امبدینگ دسته‌ای — پیش‌فرض تک‌تک؛ پرووایدرها بهینه‌اش می‌کنند."""
+        return [self.embed(t, model) for t in texts]
+
     # ---- فهرستِ زنده‌ی مدل‌ها (پیش‌فرض: خالی) ----
     def list_models(self) -> List[Dict[str, Any]]:
         """[{'id': str, 'created': epoch|None}] از خودِ پرووایدر."""
         return []
+
+    # ---- استریم (پیش‌فرض: کل پاسخ را یک‌جا می‌دهد) ----
+    def stream(self, messages: List[Dict[str, str]], model: str, **kw):
+        yield self.chat(messages, model, **kw).text
 
     # ---- بینایی (عکس) — پیش‌فرض: پشتیبانی ندارد ----
     def chat_vision(self, prompt: str, images: List[Dict[str, str]],
@@ -148,6 +172,11 @@ class BaseProvider(ABC):
                 attempt += 1
                 self.stats.errors += 1
                 self.stats.last_error = f"{type(e).__name__}: {e}"
+                # خطای دائمی → retry بی‌فایده است، فوراً بالا بده تا fallback بخورد
+                if is_permanent_error(e):
+                    log.warning("%s خطای دائمی — بدون retry: %s",
+                                self.name, str(e)[:120])
+                    raise
                 if attempt > self.max_retries:
                     raise
                 backoff = min(2 ** attempt, 8) + random.random()
@@ -209,6 +238,32 @@ class OpenAIProvider(BaseProvider):
         r = client.embeddings.create(model=model or self.embed_model, input=text)
         return r.data[0].embedding
 
+    def embed_many(self, texts, model=None):
+        """یک فراخوانی برای هر دسته — بسیار سریع‌تر از تک‌تک."""
+        if not texts:
+            return []
+        client = self._ensure()
+        out = []
+        BATCH = 96
+        for i in range(0, len(texts), BATCH):
+            part = [t[:8000] for t in texts[i:i + BATCH]]
+            r = client.embeddings.create(model=model or self.embed_model, input=part)
+            out.extend(d.embedding for d in
+                       sorted(r.data, key=lambda d: getattr(d, "index", 0)))
+        return out
+
+    def stream(self, messages, model, **kw):
+        client = self._ensure()
+        resp = client.chat.completions.create(
+            model=model, messages=messages, stream=True, **kw)
+        for chunk in resp:
+            try:
+                delta = chunk.choices[0].delta.content
+            except Exception:  # noqa: BLE001
+                delta = None
+            if delta:
+                yield delta
+
     def list_models(self) -> List[Dict[str, Any]]:
         client = self._ensure()
         out = []
@@ -248,6 +303,69 @@ class TogetherProvider(OpenAIProvider):
             )
         return self._client
 
+    def list_models(self) -> List[Dict[str, Any]]:
+        # اسکیمای Together با SDKِ OpenAI ناسازگار است؛ مستقیم HTTP می‌زنیم.
+        # User-Agent لازم است وگرنه Cloudflareِ Together با 403 بلاک می‌کند.
+        import urllib.request
+        key = self.api_key or os.getenv("TOGETHER_API_KEY")
+        req = urllib.request.Request(
+            "https://api.together.xyz/v1/models",
+            headers={"Authorization": f"Bearer {key}",
+                     "Accept": "application/json",
+                     "User-Agent": "AI-Orchestra/1.0 (+https://ai.mycs.app)"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            data = json.load(r)
+        items = data if isinstance(data, list) else data.get("data", [])
+        out = []
+        for m in items:
+            mid = m.get("id") or m.get("name")
+            if mid:
+                out.append({"id": mid, "created": m.get("created")})
+        return out
+
+
+class CustomOpenAIProvider(OpenAIProvider):
+    """
+    هر سرویسِ سازگار با OpenAI که کاربر از کنترل‌پنل اضافه می‌کند:
+    DeepSeek، Groq، OpenRouter، Fireworks، Mistral، xAI، سرور محلی و…
+    فقط base_url + کلید لازم دارد؛ هیچ fallbackی به env ندارد.
+    """
+    def __init__(self, name: str, api_key: str, base_url: str,
+                 price_per_mtok: float = 1.0, **kw):
+        super().__init__(api_key=api_key, base_url=base_url, **kw)
+        self.name = name or "custom"
+        self.price_per_mtok = price_per_mtok
+
+    def is_available(self) -> bool:
+        return bool(self.api_key and self.base_url)
+
+    def _ensure(self):
+        if self._client is None:
+            from openai import OpenAI
+            self._client = OpenAI(api_key=self.api_key, base_url=self.base_url)
+        return self._client
+
+    def list_models(self) -> List[Dict[str, Any]]:
+        # بعضی سرویس‌ها اسکیمای غیراستاندارد دارند؛ اول SDK، بعد HTTP خام
+        try:
+            return super().list_models()
+        except Exception:  # noqa: BLE001
+            import urllib.request
+            url = self.base_url.rstrip("/") + "/models"
+            req = urllib.request.Request(
+                url, headers={"Authorization": f"Bearer {self.api_key}",
+                              "Accept": "application/json",
+                              "User-Agent": "AI-Orchestra/1.0"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                data = json.load(r)
+            items = data if isinstance(data, list) else data.get("data", [])
+            out = []
+            for m in items:
+                mid = m.get("id") or m.get("name")
+                if mid:
+                    out.append({"id": mid, "created": m.get("created")})
+            return out
+
 
 class AnthropicProvider(BaseProvider):
     name = "anthropic"
@@ -263,19 +381,66 @@ class AnthropicProvider(BaseProvider):
             )
         return self._client
 
+    # سیستم‌پرامپت‌های بلند‌تر از این آستانه کَش می‌شوند (≈۱۰۲۴ توکن)
+    _CACHE_THRESHOLD = 3_800  # characters
+
     def chat(self, messages, model, **kw) -> LLMResponse:
         t0 = time.time()
         client = self._ensure()
         # جدا کردن system از بقیه‌ی پیام‌ها (فرمت Anthropic)
-        system = "\n".join(m["content"] for m in messages if m["role"] == "system")
+        sys_text = "\n".join(m["content"] for m in messages if m["role"] == "system")
         conv = [m for m in messages if m["role"] != "system"]
+        max_tokens = kw.pop("max_tokens", 4096)
+
+        # --- Prompt Cache: سیستم‌پرامپت‌های بلند را کَش کن ---
+        if sys_text and len(sys_text) >= self._CACHE_THRESHOLD:
+            system: Any = [{"type": "text", "text": sys_text,
+                             "cache_control": {"type": "ephemeral"}}]
+            hdrs = dict(kw.pop("extra_headers", {}) or {})
+            hdrs["anthropic-beta"] = "prompt-caching-2024-07-31"
+            kw["extra_headers"] = hdrs
+        else:
+            system = sys_text or None
+        # -------------------------------------------------------
+
         resp = client.messages.create(
-            model=model, system=system or None, messages=conv,
-            max_tokens=kw.pop("max_tokens", 4096), **kw,
+            model=model, system=system, messages=conv,
+            max_tokens=max_tokens, **kw,
         )
         text = "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
+        # --- Usage extraction ---
+        u = getattr(resp, "usage", None)
+        usage: Dict[str, Any] = {}
+        if u:
+            usage = {
+                "input_tokens":                getattr(u, "input_tokens", 0),
+                "output_tokens":               getattr(u, "output_tokens", 0),
+                "cache_read_input_tokens":     getattr(u, "cache_read_input_tokens", 0),
+                "cache_creation_input_tokens": getattr(u, "cache_creation_input_tokens", 0),
+            }
+        # ------------------------
         return LLMResponse(text=text, provider=self.name, model=model, raw=resp,
-                           latency_s=time.time() - t0)
+                           usage=usage, latency_s=time.time() - t0)
+
+    def stream(self, messages, model, **kw):
+        client = self._ensure()
+        sys_text = "\n".join(m["content"] for m in messages if m["role"] == "system")
+        conv = [m for m in messages if m["role"] != "system"]
+        max_tokens = kw.pop("max_tokens", 4096)
+        if sys_text and len(sys_text) >= self._CACHE_THRESHOLD:
+            system: Any = [{"type": "text", "text": sys_text,
+                             "cache_control": {"type": "ephemeral"}}]
+            hdrs = dict(kw.pop("extra_headers", {}) or {})
+            hdrs["anthropic-beta"] = "prompt-caching-2024-07-31"
+            kw["extra_headers"] = hdrs
+        else:
+            system = sys_text or None
+        with client.messages.stream(model=model, system=system,
+                                     messages=conv, max_tokens=max_tokens,
+                                     **kw) as s:
+            for text in s.text_stream:
+                if text:
+                    yield text
 
     def list_models(self) -> List[Dict[str, Any]]:
         client = self._ensure()
@@ -339,6 +504,24 @@ class GeminiProvider(BaseProvider):
         return LLMResponse(text=resp.text or "", provider=self.name, model=model,
                            raw=resp, latency_s=time.time() - t0)
 
+    def stream(self, messages, model, **kw):
+        genai = self._ensure()
+        sys_msgs = [m["content"] for m in messages if m["role"] == "system"]
+        gmodel = genai.GenerativeModel(
+            model, system_instruction="\n".join(sys_msgs) or None)
+        history = []
+        for m in messages:
+            if m["role"] == "system":
+                continue
+            history.append({"role": "user" if m["role"] == "user" else "model",
+                            "parts": [m["content"]]})
+        for chunk in gmodel.generate_content(history, stream=True):
+            try:
+                if chunk.text:
+                    yield chunk.text
+            except Exception:  # noqa: BLE001
+                pass
+
     def list_models(self) -> List[Dict[str, Any]]:
         genai = self._ensure()
         out = []
@@ -376,19 +559,38 @@ class LLMRouter:
     """
 
     # نگاشتِ نوع کار -> ترتیب اولویت (provider, model)
+        # آپدیت 2025-2026
     DEFAULT_ROUTES: Dict[str, List[Tuple[str, str]]] = {
-        "reasoning": [("anthropic", "claude-opus-4-8"),
-                      ("openai", "gpt-4o"),
-                      ("together", "deepseek-ai/DeepSeek-V3")],
-        "coding":    [("together", "deepseek-ai/DeepSeek-V3"),
-                      ("anthropic", "claude-opus-4-8"),
-                      ("openai", "gpt-4o")],
-        "fast":      [("together", "meta-llama/Llama-3.3-70B-Instruct-Turbo"),
-                      ("gemini", "gemini-1.5-flash"),
-                      ("openai", "gpt-4o-mini")],
-        "default":   [("anthropic", "claude-sonnet-5"),
-                      ("openai", "gpt-4o"),
-                      ("together", "meta-llama/Llama-3.3-70B-Instruct-Turbo")],
+        "reasoning": [
+            ("anthropic", "claude-opus-4-8"),
+            ("openai", "o3"),
+            ("openai", "gpt-4.1"),
+            ("together", "deepseek-ai/DeepSeek-R1"),
+        ],
+        "coding": [
+            ("together", "deepseek-ai/DeepSeek-V3"),
+            ("openai", "o4-mini"),
+            ("openai", "gpt-4.1-mini"),
+            ("anthropic", "claude-sonnet-5"),
+        ],
+        "fast": [
+            ("gemini", "gemini-2.5-flash"),
+            ("openai", "gpt-4.1-nano"),
+            ("openai", "gpt-4o-mini"),
+            ("together", "meta-llama/Llama-3.3-70B-Instruct-Turbo"),
+        ],
+        "creative": [
+            ("openai", "gpt-4.1-mini"),
+            ("gemini", "gemini-2.5-flash"),
+            ("anthropic", "claude-sonnet-5"),
+            ("together", "meta-llama/Llama-4-Maverick-17B-128E-Instruct-FP8"),
+        ],
+        "default": [
+            ("openai", "gpt-4.1-mini"),
+            ("gemini", "gemini-2.5-flash"),
+            ("anthropic", "claude-3-5-haiku-latest"),
+            ("together", "meta-llama/Llama-3.3-70B-Instruct-Turbo"),
+        ],
     }
 
     def __init__(self, providers: Optional[Dict[str, BaseProvider]] = None,
@@ -400,25 +602,80 @@ class LLMRouter:
             "gemini": GeminiProvider(),
         }
         self.routes = routes or self.DEFAULT_ROUTES
+        # مدل‌هایی که «دائمی» در دسترس نیستند (مثلاً non-serverless یا حذف‌شده)
+        # تا در فراخوانی‌های بعدی وقت تلف نکنیم.
+        self.blocked: set = set()
+
+    @staticmethod
+    def _is_permanent(err: Exception) -> bool:
+        return is_permanent_error(err)
+
+    def _note_failure(self, provider_name: str, model: str, err: Exception):
+        if self._is_permanent(err):
+            self.blocked.add((provider_name, model))
+            log.warning("مدل %s/%s کنار گذاشته شد (خطای دائمی): %s",
+                        provider_name, model, str(err)[:120])
+
+    def _usable(self, provider_name: str, model: str) -> bool:
+        if (provider_name, model) in self.blocked:
+            return False
+        p = self.providers.get(provider_name)
+        return bool(p and p.is_available())
 
     def available_providers(self) -> List[str]:
         return [n for n, p in self.providers.items() if p.is_available()]
+
+    def pick(self, task: str = "default"):
+        """اولین پرووایدرِ در دسترس برای یک نوع کار: (provider, name, model)."""
+        chain = self.routes.get(task, self.routes["default"])
+        for provider_name, model in chain:
+            if self._usable(provider_name, model):
+                return self.providers[provider_name], provider_name, model
+        return None, None, None
 
     def complete(self, messages: List[Dict[str, str]], task: str = "default",
                  **kw) -> LLMResponse:
         chain = self.routes.get(task, self.routes["default"])
         last_err: Optional[Exception] = None
         for provider_name, model in chain:
-            provider = self.providers.get(provider_name)
-            if not provider or not provider.is_available():
+            if not self._usable(provider_name, model):
                 continue
+            provider = self.providers[provider_name]
             try:
                 log.info("routing task=%s -> %s/%s", task, provider_name, model)
                 return provider.generate(messages, model, **kw)
             except Exception as e:  # noqa: BLE001 — عمداً همه را می‌گیریم تا fallback بدهیم
                 last_err = e
+                self._note_failure(provider_name, model, e)
                 log.warning("provider %s failed: %s — trying next", provider_name, e)
         raise RuntimeError(f"همه‌ی پرووایدرها برای task={task} ناموفق بودند: {last_err}")
+
+    def complete_chain(self, messages: List[Dict[str, str]],
+                       chain: List[Tuple[str, str]], **kw) -> LLMResponse:
+        """
+        اجرای یک زنجیره‌ی مشخصِ (provider, model) به‌ترتیب، با fallback:
+        اولین گزینه‌ی در دسترس امتحان می‌شود و در صورت خطا سراغ بعدی می‌رود.
+        برای مدلِ per-agent (Primary -> Fallback -> …) استفاده می‌شود.
+        """
+        last_err: Optional[Exception] = None
+        tried = False
+        for provider_name, model in chain:
+            if not self._usable(provider_name, model):
+                continue
+            provider = self.providers[provider_name]
+            tried = True
+            try:
+                log.info("agent-chain -> %s/%s", provider_name, model)
+                return provider.generate(messages, model, **kw)
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+                self._note_failure(provider_name, model, e)
+                log.warning("chain member %s/%s failed: %s — next",
+                            provider_name, model, e)
+        if not tried:
+            # هیچ‌کدام از مدل‌های زنجیره در دسترس نبود → route پیش‌فرض
+            return self.complete(messages, task="default", **kw)
+        raise RuntimeError(f"کل زنجیره‌ی مدل‌ها ناموفق بود: {last_err}")
 
 
 # ===========================================================================
@@ -504,6 +761,105 @@ class LongTermMemory:
         # وزن‌دهی ساده‌ی جاکارد + پوشش کوئری
         return len(overlap) / (math.sqrt(len(set(qt)) * len(set(dt))) or 1e-9)
 
+    # ---- هرس و ادغام ----
+    # ارزشِ نسبیِ هر نوع حافظه: حقایق و رویه‌ها دستچین‌شده‌اند و می‌مانند،
+    # اپیزودیک صرفاً تاریخچه است و اول قربانی می‌شود.
+    KIND_VALUE = {"semantic": 3, "procedural": 3, "reflection": 2, "episodic": 1}
+
+    def _jaccard(self, a: str, b: str) -> float:
+        ta, tb = set(self._tokenize(a)), set(self._tokenize(b))
+        if not ta or not tb:
+            return 0.0
+        return len(ta & tb) / len(ta | tb)
+
+    def _rank(self, rec: MemoryRecord) -> tuple:
+        """هرچه بزرگ‌تر، ارزشمندتر."""
+        return (self.KIND_VALUE.get(rec.kind, 1), len(rec.content or ""),
+                rec.created_at or "")
+
+    def consolidate(self, max_records: int = 400, sim_threshold: float = 0.82,
+                    keep_days: int = 120, dry_run: bool = False) -> Dict[str, Any]:
+        """
+        ادغام تکراری‌ها و هرس حافظه.
+          - رکوردهای بسیار شبیه به هم → فقط ارزشمندترین می‌ماند.
+          - اپیزودیکِ خیلی قدیمی حذف می‌شود (حقایق و رویه‌ها هرگز).
+          - در نهایت سقف تعداد اعمال می‌شود، باز هم به نفع دستچین‌شده‌ها.
+        خروجی: آمار کار. با dry_run=True فقط گزارش می‌دهد.
+        """
+        before = len(self.records)
+        kept: List[MemoryRecord] = []
+        dupes = 0
+        # ارزشمندترها اول، تا نسخه‌ی بهتر بماند و ضعیف‌ترها به آن چسبانده شوند
+        for rec in sorted(self.records, key=self._rank, reverse=True):
+            twin = None
+            for k in kept:
+                if k.kind != rec.kind and 1 in (self.KIND_VALUE.get(k.kind, 1),
+                                                self.KIND_VALUE.get(rec.kind, 1)):
+                    pass  # اپیزودیک و سمنتیک می‌توانند شبیه باشند؛ باز هم ادغام کن
+                if self._jaccard(k.content, rec.content) >= sim_threshold:
+                    twin = k
+                    break
+            if twin is None:
+                kept.append(rec)
+            else:
+                dupes += 1
+
+        # اپیزودیکِ کهنه
+        aged = 0
+        if keep_days:
+            cutoff = (datetime.now(timezone.utc).timestamp() - keep_days * 86400)
+            fresh = []
+            for r in kept:
+                if r.kind == "episodic":
+                    try:
+                        ts = datetime.fromisoformat(r.created_at).timestamp()
+                    except Exception:  # noqa: BLE001
+                        ts = cutoff + 1
+                    if ts < cutoff:
+                        aged += 1
+                        continue
+                fresh.append(r)
+            kept = fresh
+
+        # سقف تعداد
+        trimmed = 0
+        if max_records and len(kept) > max_records:
+            kept.sort(key=self._rank, reverse=True)
+            trimmed = len(kept) - max_records
+            kept = kept[:max_records]
+
+        stats = {"before": before, "after": len(kept), "merged": dupes,
+                 "aged_out": aged, "trimmed": trimmed,
+                 "removed": before - len(kept)}
+        if dry_run:
+            return stats
+
+        # ترتیب زمانی را برگردان و فایل را بازنویسی کن
+        kept.sort(key=lambda r: r.created_at or "")
+        self.records = kept
+        try:
+            with self.path.open("w", encoding="utf-8") as f:
+                for r in kept:
+                    f.write(json.dumps(asdict(r), ensure_ascii=False) + "\n")
+        except OSError as e:
+            log.warning("بازنویسی حافظه ناموفق: %s", e)
+        log.info("حافظه هرس شد: %s", stats)
+        return stats
+
+    def delete(self, rec_id: str) -> bool:
+        """حذف دستیِ یک رکورد."""
+        n = len(self.records)
+        self.records = [r for r in self.records if r.id != rec_id]
+        if len(self.records) == n:
+            return False
+        try:
+            with self.path.open("w", encoding="utf-8") as f:
+                for r in self.records:
+                    f.write(json.dumps(asdict(r), ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+        return True
+
     def summarize_for_prompt(self, query: str, k: int = 5) -> str:
         hits = self.search(query, k=k)
         if not hits:
@@ -533,7 +889,16 @@ class Tool(ABC):
 
 class ReadFileTool(Tool):
     name = "READ_FILE"
-    description = "خواندن یک فایل محلی. args: {path}"
+    description = (
+        'READ_FILE {"path": "src/x.py"} — خواندن فایل (حداکثر ۳۰۰ خط اول). '
+        'برای فایل‌های بزرگ از offset و limit استفاده کن: '
+        'READ_FILE {"path": "foo.html", "offset": 200, "limit": 100} '
+        '(offset = شماره‌ی خطِ شروع، limit = تعداد خطوط). '
+        'اگر نمی‌دانی کجاست، اول SEARCH_PROJECT بزن.'
+    )
+
+    # File cache: path → (mtime, size, lines[])  — process-level, zero API cost on hit
+    _cache: Dict[str, tuple] = {}
 
     def __init__(self, root: str = "."):
         self.root = Path(root).resolve()
@@ -544,17 +909,34 @@ class ReadFileTool(Tool):
             raise PermissionError("دسترسی خارج از ریشه‌ی مجاز مسدود است.")
         return p
 
-    def run(self, path: str = "", **_) -> ToolResult:
+    def run(self, path: str = "", offset: int = 0, limit: int = 300, **_) -> ToolResult:
         try:
-            data = self._safe(path).read_text(encoding="utf-8")
-            return ToolResult(True, data)
+            p = self._safe(path)
+            st = p.stat()
+            key = str(p)
+            cached = ReadFileTool._cache.get(key)
+            if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
+                lines = cached[2]
+            else:
+                lines = p.read_text(encoding="utf-8").splitlines(keepends=True)
+                ReadFileTool._cache[key] = (st.st_mtime, st.st_size, lines)
+            total = len(lines)
+            chunk = lines[offset: offset + limit]
+            header = f"[{path} — lines {offset+1}–{min(offset+limit, total)} of {total}]\n"
+            return ToolResult(True, header + "".join(chunk))
         except Exception as e:  # noqa: BLE001
             return ToolResult(False, "", f"{type(e).__name__}: {e}")
 
 
 class WriteFileTool(Tool):
     name = "WRITE_FILE"
-    description = "نوشتن در یک فایل محلی. args: {path, content}"
+    description = ('نوشتن در یک فایل محلی. args: {path, content, append}. '
+                   '⚠ فایل بزرگ (مثل HTML کامل) را هرگز در یک اکشن نفرست — '
+                   'JSON خراب می‌شود و path خالی برمی‌گردد. '
+                   'همیشه تکه‌تکه بنویس: '
+                   'تکه‌ی اول: append:false (ایجاد/بازنویسی). '
+                   'تکه‌های بعد: append:true (ادامه). '
+                   'هر تکه حداکثر ۸۰ خط.')
 
     def __init__(self, root: str = "."):
         self.root = Path(root).resolve()
@@ -565,12 +947,29 @@ class WriteFileTool(Tool):
             raise PermissionError("دسترسی خارج از ریشه‌ی مجاز مسدود است.")
         return p
 
-    def run(self, path: str = "", content: str = "", **_) -> ToolResult:
+    def run(self, path: str = "", content: str = "", append: bool = False,
+            **_) -> ToolResult:
         try:
+            if not str(path).strip():
+                return ToolResult(False, "", "path خالی است — یک نامِ فایل بده "
+                                             "(مثلاً joulebound-prototype.html). "
+                                             "اگر فایل بزرگ است، تکه‌تکه با "
+                                             "append:true بنویس.")
             p = self._safe(path)
+            if p.is_dir():
+                return ToolResult(False, "", f"«{path}» یک پوشه است، نه فایل — "
+                                             "یک نامِ فایل بده.")
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(content, encoding="utf-8")
-            return ToolResult(True, f"{len(content)} کاراکتر در {path} نوشته شد.")
+            mode = "a" if append else "w"
+            with open(p, mode, encoding="utf-8") as f:
+                n = f.write(content)
+            try:
+                total = p.stat().st_size
+            except Exception:  # noqa: BLE001
+                total = n
+            verb = "به انتهای" if append else "در"
+            return ToolResult(True, f"{n} کاراکتر {verb} {path} نوشته شد "
+                                    f"(حجمِ کل: {total} بایت).")
         except Exception as e:  # noqa: BLE001
             return ToolResult(False, "", f"{type(e).__name__}: {e}")
 
@@ -582,15 +981,26 @@ class RunPythonTool(Tool):
     def __init__(self, timeout: int = 20):
         self.timeout = timeout
 
+    # کلیدهایی که نباید در env کدِ اجراشده دیده شوند (سکرت‌ها).
+    _SECRET_ENV = ("KEY", "SECRET", "TOKEN", "PASSWORD", "PASS", "CREDENTIAL")
+
+    def _safe_env(self) -> dict:
+        """env بدون سکرت‌ها — تا کدِ اجراشده نتواند کلیدهای API را بخواند."""
+        return {k: v for k, v in os.environ.items()
+                if not any(s in k.upper() for s in self._SECRET_ENV)}
+
     def run(self, code: str = "", **_) -> ToolResult:
+        workdir = tempfile.mkdtemp(prefix="orch_run_")
         try:
             with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False,
-                                             encoding="utf-8") as f:
+                                             encoding="utf-8", dir=workdir) as f:
                 f.write(code)
                 fname = f.name
             proc = subprocess.run(
                 ["python", fname], capture_output=True, text=True,
                 timeout=self.timeout,
+                cwd=workdir,               # پوشه‌ی کاریِ جدا، نه ریشه‌ی سرور
+                env=self._safe_env(),      # بدون سکرت‌ها
             )
             os.unlink(fname)
             out = proc.stdout
@@ -601,6 +1011,12 @@ class RunPythonTool(Tool):
             return ToolResult(False, "", f"زمان اجرا از {self.timeout}s گذشت.")
         except Exception as e:  # noqa: BLE001
             return ToolResult(False, "", f"{type(e).__name__}: {e}")
+        finally:
+            try:
+                import shutil as _sh
+                _sh.rmtree(workdir, ignore_errors=True)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 # ===========================================================================
@@ -632,7 +1048,8 @@ class SelfDebugger:
         except SyntaxError as e:
             return f"SyntaxError: {e}"
 
-    def solve(self, task_prompt: str) -> Dict[str, Any]:
+    def solve(self, task_prompt: str,
+              chain: Optional[List[Tuple[str, str]]] = None) -> Dict[str, Any]:
         messages = [
             {"role": "system", "content":
                 "تو یک مهندس پایتونِ دقیق هستی. فقط کد صحیح و قابل‌اجرا تولید کن. "
@@ -642,7 +1059,10 @@ class SelfDebugger:
         history: List[Dict[str, Any]] = []
         code = ""
         for attempt in range(1, self.max_attempts + 1):
-            resp = self.router.complete(messages, task="coding")
+            if chain:
+                resp = self.router.complete_chain(messages, chain)
+            else:
+                resp = self.router.complete(messages, task="coding")
             code = self._extract_code(resp.text)
 
             syn = self._static_check(code)

@@ -4,3 +4,10 @@ gunicorn>=21.0.0
 openai>=1.30.0
 anthropic>=0.30.0
 google-generativeai>=0.7.0
+# --- quantum (QUANTUM_RUN tool) ---
+# simulator needs qiskit + qiskit-aer; real IBM hardware needs qiskit-ibm-runtime
+qiskit>=1.0
+qiskit-aer>=0.14
+qiskit-ibm-runtime>=0.20
+# --- BROWSER_TEST (اجرا و اسکرین‌شاتِ بیلدِ web) ---
+playwright>=1.44

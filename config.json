@@ -2,15 +2,68 @@
   "project": "mycs.app",
   "auto_models": true,
   "routes": {
-    "reasoning": [["anthropic", "claude-opus-4-8"], ["openai", "gpt-4o"], ["together", "deepseek-ai/DeepSeek-V3"]],
-    "coding":    [["together", "deepseek-ai/DeepSeek-V3"], ["anthropic", "claude-opus-4-8"], ["openai", "gpt-4o"]],
-    "fast":      [["together", "meta-llama/Llama-3.3-70B-Instruct-Turbo"], ["gemini", "gemini-1.5-flash"], ["openai", "gpt-4o-mini"]],
-    "default":   [["anthropic", "claude-sonnet-5"], ["openai", "gpt-4o"], ["together", "meta-llama/Llama-3.3-70B-Instruct-Turbo"]]
+    "reasoning": [
+      ["anthropic", "claude-opus-4-8"],
+      ["openai", "o3"],
+      ["openai", "gpt-4.1"],
+      ["together", "deepseek-ai/DeepSeek-R1"]
+    ],
+    "coding": [
+      ["together", "deepseek-ai/DeepSeek-V3"],
+      ["openai", "gpt-4.1-mini"],
+      ["anthropic", "claude-sonnet-5"],
+      ["openai", "o4-mini"]
+    ],
+    "fast": [
+      ["gemini", "gemini-2.5-flash"],
+      ["openai", "gpt-4.1-nano"],
+      ["openai", "gpt-4o-mini"],
+      ["together", "meta-llama/Llama-3.3-70B-Instruct-Turbo"]
+    ],
+    "creative": [
+      ["openai", "gpt-4.1-mini"],
+      ["gemini", "gemini-2.5-flash"],
+      ["anthropic", "claude-sonnet-5"],
+      ["together", "meta-llama/Llama-4-Maverick-17B-128E-Instruct-FP8"]
+    ],
+    "default": [
+      ["openai", "gpt-4.1-mini"],
+      ["gemini", "gemini-2.5-flash"],
+      ["anthropic", "claude-3-5-haiku-latest"],
+      ["together", "meta-llama/Llama-3.3-70B-Instruct-Turbo"]
+    ]
   },
   "roles": {
-    "architect": {"name": "Architect", "task": "reasoning", "persona": "You are a senior software architect. You break the problem into a clean architecture, modules and clear contracts. You do not write code; only the plan and technical decisions."},
-    "coder":     {"name": "Coder", "task": "coding", "persona": "You are a precise Python engineer. Following the architect's plan, you produce complete, clean, runnable code. Put code in a ```python block."},
-    "researcher":{"name": "Researcher", "task": "fast", "persona": "You are a researcher who quickly and accurately gathers information and options and states the trade-offs clearly."},
-    "reviewer":  {"name": "Reviewer", "task": "reasoning", "persona": "You are a strict code and design reviewer. You find bugs, security risks and weaknesses and propose concrete fixes."}
-  }
+    "architect": {
+      "name": "Architect",
+      "task": "reasoning",
+      "persona": "You are a senior software architect. You break the problem into a clean architecture, modules and clear contracts. You do not write code; only the plan and technical decisions.",
+      "locked_model": null
+    },
+    "coder": {
+      "name": "Coder",
+      "task": "coding",
+      "persona": "You are a precise Python engineer. Following the architect's plan, you produce complete, clean, runnable code. Put code in a ```python block.",
+      "locked_model": null
+    },
+    "researcher": {
+      "name": "Researcher",
+      "task": "fast",
+      "persona": "You are a researcher who quickly and accurately gathers information and options and states the trade-offs clearly.",
+      "locked_model": null
+    },
+    "reviewer": {
+      "name": "Reviewer",
+      "task": "reasoning",
+      "persona": "You are a strict code and design reviewer. You find bugs, security risks and weaknesses and propose concrete fixes.",
+      "locked_model": null
+    },
+    "security_expert": {
+      "name": "Security Expert",
+      "task": "reasoning",
+      "persona": "You are an expert in physical and game anti-cheat security. Scan for memory injection vulnerabilities.",
+      "locked_model": null
+    }
+  },
+  "custom_agents": {}
 }
